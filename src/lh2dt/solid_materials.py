@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+import numpy as np
+
 from .geometry import HorizontalVesselGeometry
 
 
@@ -192,3 +194,66 @@ def horizontal_vessel_316_wall_axial_conductance_W_K(
     if not math.isfinite(conductance) or conductance <= 0.0:
         raise ValueError("computed wall axial conductance must be finite and positive")
     return conductance
+
+
+def horizontal_vessel_wall_vertical_shape_factors_m(
+    geometry: HorizontalVesselGeometry,
+    *,
+    shell_thickness_m: float,
+    head_thickness_m: float,
+    wall_node_count: int,
+) -> tuple[float, ...]:
+    """Thin-sheet Fourier shape factors between horizontal wall-band centers.
+
+    Assume temperature is uniform around each horizontal contour. The local
+    conduction cross-section is the contour integral of thickness times the
+    magnitude of the surface gradient of elevation. Integrate its reciprocal
+    in elevation to obtain the resistance per unit inverse conductivity.
+    """
+    for thickness in (shell_thickness_m, head_thickness_m):
+        if not math.isfinite(thickness) or thickness <= 0.0:
+            raise ValueError("shell and head thicknesses must be finite and positive")
+    if isinstance(wall_node_count, bool) or not isinstance(wall_node_count, int) or wall_node_count < 2:
+        raise ValueError("wall_node_count must be an integer of at least two")
+
+    radius = geometry.radius
+    depth = geometry.head_depth
+    points, weights = np.polynomial.legendre.leggauss(32)
+    # The two half heads form one ellipsoid for the contour integral.
+    azimuth = (points + 1.0) * math.pi / 4.0
+    ellipse_metric = (depth * np.sin(azimuth))**2 + (radius * np.cos(azimuth))**2
+    centers = (np.arange(wall_node_count) + 0.5) * 2.0 / wall_node_count - 1.0
+    factors = []
+    for lower, upper in zip(centers[:-1], centers[1:]):
+        half_interval = 0.5 * (upper - lower)
+        u = 0.5 * (upper + lower) + half_interval * points
+        radial_fraction = 1.0 - u**2
+        shell_contour = 2.0 * geometry.straight_length * np.sqrt(radial_fraction)
+        if depth == 0.0:
+            head_contour = 4.0 * radius * np.sqrt(radial_fraction)
+        else:
+            contour_metric = radial_fraction[:, None] * ellipse_metric[None, :]
+            surface_metric = np.sqrt(contour_metric + (depth * u[:, None])**2)
+            head_contour = math.pi * ((contour_metric / surface_metric) @ weights)
+        section_m2 = shell_thickness_m * shell_contour + head_thickness_m * head_contour
+        factors.append(1.0 / float(radius * half_interval * (weights @ (1.0 / section_m2))))
+    return tuple(factors)
+
+
+def nist_316_wall_conduction_integral_W_m(lower_temperature_K: float, upper_temperature_K: float) -> float:
+    """Signed integral of k(T) dT evaluated with three-point Gauss quadrature."""
+    midpoint = 0.5 * (lower_temperature_K + upper_temperature_K)
+    half_span = 0.5 * (upper_temperature_K - lower_temperature_K)
+    offset = math.sqrt(3.0 / 5.0) * half_span
+    # Validate endpoints because the quadrature nodes lie inside the interval.
+    if not (4.0 <= lower_temperature_K <= 300.0 and 4.0 <= upper_temperature_K <= 300.0):
+        raise ValueError("wall temperatures must lie within the NIST 4--300 K range")
+    if half_span == 0.0:
+        return 0.0
+    return half_span * (
+        (5.0 / 9.0) * (
+            nist_316_thermal_conductivity_W_mK(midpoint - offset)
+            + nist_316_thermal_conductivity_W_mK(midpoint + offset)
+        )
+        + (8.0 / 9.0) * nist_316_thermal_conductivity_W_mK(midpoint)
+    )

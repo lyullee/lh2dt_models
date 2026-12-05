@@ -112,6 +112,38 @@ def _dimensionless_groups(
     return grashof, rayleigh, prandtl, psi
 
 
+def sakowski_2014_unscaled_interface_coefficient_W_m2K(
+    *,
+    delta_temperature_K: float,
+    diameter_m: float,
+    density_kg_m3: float,
+    viscosity_Pa_s: float,
+    thermal_conductivity_W_mK: float,
+    isobaric_heat_capacity_J_kgK: float,
+    expansion_coefficient_1_K: float,
+    gravity_m_s2: float,
+) -> float:
+    """Published SINDA/FLUINT interface base term, without enclosure scaling.
+
+    Sakowski, NASA NTRS 20150002093, Eqs. (4)-(5) describes an extra
+    enclosure correction without specifying its factors. This function
+    exposes the unscaled sensitivity only, using the equivalent circular
+    interface diameter and the standard temperature-based Rayleigh number.
+    """
+    _, rayleigh, _, _ = _dimensionless_groups(
+        delta_temperature_K=delta_temperature_K,
+        characteristic_length_m=diameter_m,
+        density_kg_m3=density_kg_m3,
+        viscosity_Pa_s=viscosity_Pa_s,
+        thermal_conductivity_W_mK=thermal_conductivity_W_mK,
+        isobaric_heat_capacity_J_kgK=isobaric_heat_capacity_J_kgK,
+        expansion_coefficient_1_K=expansion_coefficient_1_K,
+        gravity_m_s2=gravity_m_s2,
+    )
+    root = math.cbrt(rayleigh) if hasattr(math, "cbrt") else rayleigh ** (1.0 / 3.0)
+    return (thermal_conductivity_W_mK / diameter_m) * 0.04 * root
+
+
 def churchill_chu_vertical_plate(
     *,
     wall_minus_bulk_temperature_K: float,
@@ -164,6 +196,10 @@ def churchill_chu_vertical_plate(
         heat_transfer_coefficient_W_m2K=coefficient,
         heat_flow_W=coefficient * area * signed_delta,
     )
+
+
+class YangWestRangeError(ValueError):
+    """The Rayleigh number exceeds the published Yang-West range."""
 
 
 def yang_west_2015_cryogenic_tank(
@@ -224,7 +260,7 @@ def yang_west_2015_cryogenic_tank(
             nusselt = 0.00053 * math.sqrt(rayleigh)
             regime = "liquid-high"
         else:
-            raise ValueError(
+            raise YangWestRangeError(
                 "Yang-West liquid tank correlation requires Ra <= 5e13"
             )
     else:
@@ -235,7 +271,7 @@ def yang_west_2015_cryogenic_tank(
             nusselt = 0.08 * rayleigh ** 0.25
             regime = "vapor-high"
         else:
-            raise ValueError(
+            raise YangWestRangeError(
                 "Yang-West ullage tank correlation requires Ra < 1e12"
             )
     coefficient = nusselt * conductivity / height

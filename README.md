@@ -47,6 +47,7 @@ without publishing the facility identity or raw telemetry.
 - [Observation loading and blind validation](#observation-loading-and-blind-validation)
 - [Private asset input provenance](#private-asset-input-provenance)
 - [Adaptive integration](#adaptive-integration)
+- [Layered storage tank options](#layered-storage-tank-options)
 - [Visual network authoring contract](#visual-network-authoring-contract)
 - [Validation and reproducibility](#validation-and-reproducibility)
 - [Choosing a model level](#choosing-a-model-level)
@@ -153,6 +154,24 @@ trace = tank.simulate(
     adaptive_policy=policy,
 )
 ```
+
+## Layered storage tank options
+
+Version 0.2.0 adds independently selectable options to the existing
+`LayeredTank` model. Keep the current fixed-step call, or pass
+`integration_control=LayeredIntegrationControl()` to enable conservative
+cell-enthalpy integration, RK4 step doubling, stepwise balance checks, and
+optional low-liquid event localization.
+
+For wall heat transfer, select temperature-dependent inner-wall conduction,
+range-aware Yang–West wall convection, or spatial ambient heat paths. A
+separate quasi-steady wall callback provides a comparison case. A caller
+with a declared DPT scale can use it to initialize the two-phase inventory.
+
+Run `python examples/run_layered_thermal_options.py` for a synthetic comparison.
+See the [English options guide](docs/layered_tank_options.md) and the
+[Korean options guide](docs/층별_저장탱크_선택_옵션.md) for the contracts and
+how to combine them.
 
 ## Visual network authoring contract
 

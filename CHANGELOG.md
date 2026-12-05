@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-05
+
+### Layered storage tank
+
+- Added opt-in conservative layer enthalpy integration, step-doubling error
+  control, accepted-step mass and energy checks, and a low-liquid handoff.
+- Added geometry-aware NIST 316 wall conduction, a range-aware Yang–West
+  convection option, and an unscaled Sakowski interface sensitivity option.
+- Added spatial wall heat-budget allocation and a quasi-steady wall callback.
+- Added saturated two-phase initialization from a supplied DPT scale.
+- Added an executable synthetic comparison and English and Korean guides.
+  The existing fixed-step workflow and tank wall defaults are preserved.
+
+### Changes carried forward from the development branch
 
 - Added explicit CSV/historian observation loading with timestamp, unit,
   pressure-basis, quality-mask, quiet-window, initialization/blind-split, and

@@ -18,18 +18,24 @@ from typing import Any, Callable, Iterable
 import numpy as np
 from scipy.optimize import brentq
 
-from .geometry import HorizontalVesselGeometry
+from .geometry import DptEngineeringLevelScale, HorizontalVesselGeometry
 from .natural_convection import (
     churchill_chu_vertical_plate,
     daigle_horizontal_surface,
     daigle_vertical_wall_boundary_layer,
     daigle_vertical_wall_uniform_heat_flux,
+    sakowski_2014_unscaled_interface_coefficient_W_m2K,
+    YangWestRangeError,
     yang_west_2015_cryogenic_tank,
 )
 from .properties import HydrogenProperties, ThermoState
 from .phase_change import (
     kinetic_gas_film_heat_transfer_coefficient,
     schrage_mass_flux,
+)
+from .solid_materials import (
+    horizontal_vessel_wall_vertical_shape_factors_m,
+    nist_316_wall_conduction_integral_W_m,
 )
 from .streams import MassEnergyFlow
 from .dynamic_state_closure import build_dynamic_state_closure
@@ -71,6 +77,9 @@ class LayeredTankParameters:
     # fitted scalar UA; the empty tuple preserves the historical uniform
     # distribution.
     ambient_UA_profile_W_K: tuple[float, ...] = ()
+    # Inner shell and head thicknesses, respectively. Empty preserves the
+    # legacy scalar wall conductance; the two models are mutually exclusive.
+    wall_vertical_316_thicknesses_m: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("liquid_cell_count", "vapor_cell_count"):
@@ -101,6 +110,16 @@ class LayeredTankParameters:
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative")
+        thicknesses = tuple(self.wall_vertical_316_thicknesses_m)
+        if thicknesses:
+            if len(thicknesses) != 2 or any(
+                isinstance(value, bool) or not math.isfinite(value) or value <= 0.0
+                for value in thicknesses
+            ):
+                raise ValueError("wall_vertical_316_thicknesses_m requires two positive thicknesses")
+            if self.wall_axial_conductance_W_K != 0.0:
+                raise ValueError("vertical 316 wall conduction and scalar wall conductance are exclusive")
+            object.__setattr__(self, "wall_vertical_316_thicknesses_m", thicknesses)
         profile = tuple(self.ambient_UA_profile_W_K)
         if profile:
             if len(profile) != self.wall_node_count:
@@ -129,11 +148,11 @@ class LayeredTankParameters:
         if self.maximum_pressure_Pa <= self.minimum_pressure_Pa:
             raise ValueError("maximum_pressure_Pa must exceed minimum_pressure_Pa")
         if self.interface_heat_transfer_model not in {
-            "conduction", "daigle_2013", "kinetic_gas_film"
+            "conduction", "daigle_2013", "kinetic_gas_film", "sakowski_2014_unscaled",
         }:
             raise ValueError(
                 "interface_heat_transfer_model must be 'conduction', "
-                "'daigle_2013', or 'kinetic_gas_film'"
+                "'daigle_2013', 'kinetic_gas_film', or 'sakowski_2014_unscaled'"
             )
         if self.interface_phase_change_model not in {
             "equilibrium_energy_jump", "schrage_kinetic_energy_balance"
@@ -162,11 +181,13 @@ class LayeredTankParameters:
         if self.wall_heat_transfer_model not in {
             "constant", "churchill_chu_vertical_plate",
             "yang_west_2015_cryogenic_tank",
+            "yang_west_2015_with_churchill_fallback",
         }:
             raise ValueError(
                 "wall_heat_transfer_model must be 'constant' or "
                 "'churchill_chu_vertical_plate' or "
-                "'yang_west_2015_cryogenic_tank'"
+                "'yang_west_2015_cryogenic_tank' or "
+                "'yang_west_2015_with_churchill_fallback'"
             )
         if self.vertical_wall_circulation_model not in {
             "off",
@@ -264,6 +285,44 @@ class LayeredTankDerivative:
 
 
 @dataclass(frozen=True)
+class LayeredIntegrationControl:
+    """Numerical tolerances for step-doubled, conservative RK4 integration."""
+
+    relative_tolerance: float = 1e-5
+    pressure_atol_Pa: float = 0.25
+    cell_mass_atol_kg: float = 1e-5
+    cell_enthalpy_atol_J_kg: float = 0.25
+    wall_temperature_atol_K: float = 1e-4
+    liquid_event_tolerance_s: float = 0.25
+    mass_balance_atol_kg: float = 1e-7
+    energy_balance_atol_J: float = 0.1
+    energy_balance_rtol: float = 1e-6
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+
+    def defect(self, coarse: LayeredTankState, fine: LayeredTankState) -> float:
+        """Return the largest componentwise difference in tolerance units."""
+        comparisons = (
+            ((coarse.pressure_Pa,), (fine.pressure_Pa,), self.pressure_atol_Pa),
+            (coarse.liquid_masses_kg, fine.liquid_masses_kg, self.cell_mass_atol_kg),
+            (coarse.vapor_masses_kg, fine.vapor_masses_kg, self.cell_mass_atol_kg),
+            (coarse.liquid_specific_enthalpies_J_kg, fine.liquid_specific_enthalpies_J_kg,
+             self.cell_enthalpy_atol_J_kg),
+            (coarse.vapor_specific_enthalpies_J_kg, fine.vapor_specific_enthalpies_J_kg,
+             self.cell_enthalpy_atol_J_kg),
+            (coarse.wall_temperatures_K, fine.wall_temperatures_K, self.wall_temperature_atol_K),
+        )
+        return max(
+            abs(left - right) / (absolute + self.relative_tolerance * max(abs(left), abs(right)))
+            for old, new, absolute in comparisons
+            for left, right in zip(old, new, strict=True)
+        )
+
+
+@dataclass(frozen=True)
 class LayeredTankStepResult:
     time_s: float
     state: LayeredTankState
@@ -278,6 +337,8 @@ class LayeredTankStepResult:
     cumulative_distributed_boiling_latent_energy_J: float
     total_mass_residual_kg: float
     total_energy_residual_J: float
+    integration_defect: float | None = None
+    rejected_trials: int = 0
 
 
 CellFlows = tuple[Sequence[Iterable[MassEnergyFlow]], Sequence[Iterable[MassEnergyFlow]]]
@@ -311,6 +372,13 @@ class LayeredTank:
         self.parameters = parameters
         self.properties = properties or HydrogenProperties()
         self._wall_edges_m = np.linspace(0.0, shape.diameter, parameters.wall_node_count + 1)
+        self.wall_vertical_shape_factors_m = ()
+        if parameters.wall_vertical_316_thicknesses_m:
+            shell, head = parameters.wall_vertical_316_thicknesses_m
+            self.wall_vertical_shape_factors_m = horizontal_vessel_wall_vertical_shape_factors_m(
+                shape, shell_thickness_m=shell, head_thickness_m=head,
+                wall_node_count=parameters.wall_node_count,
+            )
         wall_cumulative = np.asarray([
             shape.at_height(float(height)).wetted_inner_area_m2
             for height in self._wall_edges_m
@@ -390,6 +458,37 @@ class LayeredTank:
                 vapor.specific_enthalpy_J_kg for _ in range(p.vapor_cell_count)
             ),
             wall_temperatures_K=tuple(float(temperature) for _ in range(p.wall_node_count)),
+        )
+
+    def initialize_saturated_from_dpt(
+        self,
+        pressure_Pa: float,
+        dpt_mmH2O: float,
+        dpt_scale: DptEngineeringLevelScale,
+        wall_temperature_K: float | None = None,
+    ) -> LayeredTankState:
+        """Initialize a layered two-phase state from an explicit DPT scale.
+
+        The DPT span, liquid density, and vessel geometry are observation
+        inputs supplied by the caller.  The conversion preserves the
+        horizontal-vessel liquid-volume relation and then delegates to the
+        existing saturated initializer.  No transmitter range, pressure
+        basis, tap location, or fitted correction is inferred here.
+        """
+
+        if not isinstance(dpt_scale, DptEngineeringLevelScale):
+            raise TypeError("dpt_scale must be DptEngineeringLevelScale")
+        inventory = dpt_scale.liquid_inventory_from_dpt(dpt_mmH2O, self.shape)
+        liquid_volume_fraction = float(inventory["liquid_volume_m3"]) / self.shape.volume_m3
+        if not 0.0 < liquid_volume_fraction < 1.0:
+            raise ValueError(
+                "DPT-derived inventory must contain both liquid and vapor; "
+                "span endpoints require a single-phase initializer"
+            )
+        return self.initialize_saturated(
+            pressure_Pa=pressure_Pa,
+            liquid_volume_fraction=liquid_volume_fraction,
+            wall_temperature_K=wall_temperature_K,
         )
 
     def initialize_temperature_profiles(
@@ -589,6 +688,91 @@ class LayeredTank:
             state.vapor_masses_kg, state.vapor_specific_enthalpies_J_kg,
             state.wall_temperatures_K,
         )
+
+    def project_volume_conserving_energy(self, state: LayeredTankState) -> LayeredTankState:
+        """Close rigid volume without changing the candidate's stored energy.
+
+        A pressure-only projection at fixed mass/enthalpy changes internal
+        energy by ``-V delta_p``. Here pressure and a common vapor-phase
+        enthalpy correction are solved together, keeping cell enthalpy
+        differences, every cell mass and wall temperature.
+        The correction is numerical; no heat, measurement or coefficient is
+        introduced. Subsequent phase projection still enforces phase labels.
+        """
+        self._validate_lengths(state)
+        volume = self.total_rigid_volume_m3
+        tolerance = max(volume, 1.0)*1e-11
+        if abs(self._volume_at_pressure(state.pressure_Pa, state)-volume) <= tolerance:
+            return state
+        masses = np.asarray((*state.liquid_masses_kg, *state.vapor_masses_kg), dtype=float)
+        enthalpies = np.asarray((*state.liquid_specific_enthalpies_J_kg,
+                                *state.vapor_specific_enthalpies_J_kg), dtype=float)
+        vapor_mass = float(sum(state.vapor_masses_kg))
+        target_internal_energy = float(np.dot(masses, enthalpies)-state.pressure_Pa*volume)
+
+        def candidate(pressure, pressure_increment=None):
+            # Difference form preserves tiny pressure corrections without
+            # subtracting two large stored-energy inventories.
+            delta_pressure = pressure-state.pressure_Pa if pressure_increment is None else pressure_increment
+            offset = delta_pressure*volume/vapor_mass
+            vapor_h = tuple(value+offset for value in state.vapor_specific_enthalpies_J_kg)
+            projected = LayeredTankState(float(pressure), state.liquid_masses_kg,
+                state.liquid_specific_enthalpies_J_kg, state.vapor_masses_kg,
+                vapor_h, state.wall_temperatures_K)
+            return self._volume_at_pressure(float(pressure), projected)-volume, projected
+
+        pmin, pmax = self.parameters.minimum_pressure_Pa, self.parameters.maximum_pressure_Pa
+        hint = min(max(state.pressure_Pa, pmin), pmax)
+        pressure = hint
+        converged = False
+        solved_increment = None
+        try:
+            for _ in range(16):
+                residual, projected = candidate(pressure)
+                if abs(residual) <= tolerance:
+                    converged = True
+                    break
+                delta = max(pressure*1e-5, 0.1)
+                lower, upper = max(pmin, pressure-delta), min(pmax, pressure+delta)
+                slope = (candidate(upper)[0]-candidate(lower)[0])/(upper-lower)
+                if not math.isfinite(slope) or abs(slope) < 1e-20:
+                    break
+                pressure = min(max(pressure-residual/slope, max(pmin, pressure*0.5)),
+                               min(pmax, pressure*1.5))
+        except (ValueError, RuntimeError, OverflowError):
+            converged = False
+        if not converged:
+            samples = []
+            for value in np.geomspace(pmin, pmax, 120):
+                try:
+                    residual = candidate(float(value))[0]
+                    if math.isfinite(residual):
+                        samples.append((float(value), residual))
+                except (ValueError, RuntimeError, OverflowError):
+                    continue
+            brackets = [(a[0], b[0]) for a, b in zip(samples, samples[1:]) if a[1]*b[1] < 0]
+            if not brackets:
+                raise ValueError("No energy-conserving layered rigid-volume projection exists")
+            lower, upper = min(brackets, key=lambda pair: abs(math.log(math.sqrt(pair[0]*pair[1])/hint)))
+            # Solve the small pressure displacement, so a relative stopping
+            # rule on a hundreds-of-kPa absolute pressure cannot dominate the
+            # much smaller volume-restoration correction.
+            solved_increment = float(brentq(
+                lambda value: candidate(state.pressure_Pa+value, value)[0],
+                lower-state.pressure_Pa, upper-state.pressure_Pa, xtol=1e-13, rtol=1e-14))
+            pressure = state.pressure_Pa+solved_increment
+        residual, projected = candidate(pressure, solved_increment)
+        actual_energy = float(np.dot(masses, np.asarray((*projected.liquid_specific_enthalpies_J_kg,
+                                *projected.vapor_specific_enthalpies_J_kg)))-pressure*volume)
+        if abs(residual) > tolerance or not math.isclose(actual_energy, target_internal_energy,
+                rel_tol=0, abs_tol=max(abs(target_internal_energy), 1.0)*1e-12):
+            error = RuntimeError(f"Energy-conserving layered pressure projection did not close "
+                f"(volume_residual_m3={residual:.12g}, tolerance_m3={tolerance:.12g}, "
+                f"energy_residual_J={actual_energy-target_internal_energy:.12g})")
+            error.candidate_state = state
+            error.projected_state = projected
+            raise error
+        return projected
 
     def _project_phase_change_manifold(
         self, state: LayeredTankState
@@ -1139,6 +1323,21 @@ class LayeredTank:
         delta_temperature = bulk.temperature_K - saturated.temperature_K
         conductance = conduction_multiplier * conductivity * area_m2 / distance_m
         conduction = conductance * delta_temperature
+        if self.parameters.interface_heat_transfer_model == "sakowski_2014_unscaled":
+            if delta_temperature == 0.0 or area_m2 <= 0.0:
+                return conduction
+            coefficient = sakowski_2014_unscaled_interface_coefficient_W_m2K(
+                delta_temperature_K=delta_temperature,
+                diameter_m=2.0 * math.sqrt(area_m2 / math.pi),
+                density_kg_m3=bulk.density_kg_m3,
+                viscosity_Pa_s=self.properties.viscosity_Pa_s(bulk),
+                thermal_conductivity_W_mK=conductivity,
+                isobaric_heat_capacity_J_kgK=self.properties.isobaric_heat_capacity_J_kgK(bulk),
+                expansion_coefficient_1_K=self.properties.isobaric_expansion_coefficient_1_K(bulk),
+                gravity_m_s2=self.parameters.gravity_m_s2,
+            )
+            # Preserve the molecular limit at small temperature gradients.
+            return max(conductance, coefficient * area_m2) * delta_temperature
         if (
             self.parameters.interface_heat_transfer_model == "conduction"
             or not convection_is_unstable
@@ -1553,24 +1752,51 @@ class LayeredTank:
                         gravity_m_s2=p.gravity_m_s2,
                     ).heat_flow_W
                 else:
-                    heat = yang_west_2015_cryogenic_tank(
-                        phase="liquid" if cell_index < nl else "vapor",
-                        wall_minus_bulk_temperature_K=delta_temperature,
-                        characteristic_height_m=phase_height,
-                        exchange_area_m2=float(area),
-                        density_kg_m3=cell.density_kg_m3,
-                        viscosity_Pa_s=self.properties.viscosity_Pa_s(cell),
-                        thermal_conductivity_W_mK=(
-                            self.properties.thermal_conductivity_W_mK(cell)
-                        ),
-                        isobaric_heat_capacity_J_kgK=(
-                            self.properties.isobaric_heat_capacity_J_kgK(cell)
-                        ),
-                        expansion_coefficient_1_K=(
-                            self.properties.isobaric_expansion_coefficient_1_K(cell)
-                        ),
-                        gravity_m_s2=p.gravity_m_s2,
-                    ).heat_flow_W
+                    try:
+                        heat = yang_west_2015_cryogenic_tank(
+                            phase="liquid" if cell_index < nl else "vapor",
+                            wall_minus_bulk_temperature_K=delta_temperature,
+                            characteristic_height_m=phase_height,
+                            exchange_area_m2=float(area),
+                            density_kg_m3=cell.density_kg_m3,
+                            viscosity_Pa_s=self.properties.viscosity_Pa_s(cell),
+                            thermal_conductivity_W_mK=(
+                                self.properties.thermal_conductivity_W_mK(cell)
+                            ),
+                            isobaric_heat_capacity_J_kgK=(
+                                self.properties.isobaric_heat_capacity_J_kgK(cell)
+                            ),
+                            expansion_coefficient_1_K=(
+                                self.properties.isobaric_expansion_coefficient_1_K(cell)
+                            ),
+                            gravity_m_s2=p.gravity_m_s2,
+                        ).heat_flow_W
+                    except YangWestRangeError:
+                        if p.wall_heat_transfer_model != (
+                            "yang_west_2015_with_churchill_fallback"
+                        ):
+                            raise
+                        # Yang--West is deliberately bounded by its published
+                        # Rayleigh ranges.  For a cell outside those ranges,
+                        # use the already-supported Churchill--Chu closure
+                        # instead of extrapolating or aborting the whole tank.
+                        heat = churchill_chu_vertical_plate(
+                            wall_minus_bulk_temperature_K=delta_temperature,
+                            characteristic_height_m=phase_height,
+                            exchange_area_m2=float(area),
+                            density_kg_m3=cell.density_kg_m3,
+                            viscosity_Pa_s=self.properties.viscosity_Pa_s(cell),
+                            thermal_conductivity_W_mK=(
+                                self.properties.thermal_conductivity_W_mK(cell)
+                            ),
+                            isobaric_heat_capacity_J_kgK=(
+                                self.properties.isobaric_heat_capacity_J_kgK(cell)
+                            ),
+                            expansion_coefficient_1_K=(
+                                self.properties.isobaric_expansion_coefficient_1_K(cell)
+                            ),
+                            gravity_m_s2=p.gravity_m_s2,
+                        ).heat_flow_W
                 heat *= (
                     p.wall_liquid_heat_transfer_multiplier
                     if cell_index < nl
@@ -2028,9 +2254,13 @@ class LayeredTank:
         )
         q_wall_axial = np.zeros(p.wall_node_count)
         for index in range(p.wall_node_count - 1):
-            heat = p.wall_axial_conductance_W_K * (
-                state.wall_temperatures_K[index + 1] - state.wall_temperatures_K[index]
-            )
+            lower, upper = state.wall_temperatures_K[index:index + 2]
+            if self.wall_vertical_shape_factors_m:
+                heat = self.wall_vertical_shape_factors_m[index] * (
+                    nist_316_wall_conduction_integral_W_m(lower, upper)
+                )
+            else:
+                heat = p.wall_axial_conductance_W_K * (upper - lower)
             q_wall_axial[index] += heat
             q_wall_axial[index + 1] -= heat
         q_wall_net = q_ambient + direct_wall - q_wall_to_fluid + q_wall_axial
@@ -2525,9 +2755,25 @@ class LayeredTank:
         fluid_heat_callback: FluidHeatCallback | None = None,
         wall_heat_callback: WallHeatCallback | None = None,
         minimum_step_s: float | None = None,
+        store_thermo: bool = True,
+        conservative_cell_enthalpy: bool = False,
+        stop_at_liquid_cell_mass_kg: float | None = None,
+        integration_control: LayeredIntegrationControl | None = None,
     ) -> list[LayeredTankStepResult]:
-        if duration_s <= 0.0 or time_step_s <= 0.0:
-            raise ValueError("duration_s and time_step_s must be positive")
+        """Advance the layered state with RK4.
+
+        The optional conservative mode integrates each cell's total enthalpy
+        instead of its specific enthalpy. It also reuses a reduced trial step
+        after a rejected stage when adaptive substeps are enabled.
+        A liquid-cell threshold returns the first accepted state at or below
+        that threshold for a caller that handles the ensuing mesh transition.
+        With integration control, two half-steps are accepted after comparison
+        with one full step. Boundary ledgers use the accepted half-steps.
+        Callbacks in this mode must be deterministic functions of time and
+        state, as rejected stages and alternate trial paths are evaluated.
+        """
+        if not all(math.isfinite(value) and value > 0.0 for value in (duration_s, time_step_s)):
+            raise ValueError("duration_s and time_step_s must be finite and positive")
         if minimum_step_s is not None and (
             not math.isfinite(minimum_step_s)
             or minimum_step_s <= 0.0
@@ -2536,6 +2782,18 @@ class LayeredTank:
             raise ValueError(
                 "minimum_step_s must be finite, positive, and no larger than time_step_s"
             )
+        if not isinstance(store_thermo, bool):
+            raise ValueError("store_thermo must be a boolean")
+        if not isinstance(conservative_cell_enthalpy, bool):
+            raise ValueError("conservative_cell_enthalpy must be a boolean")
+        if integration_control is not None and not isinstance(integration_control, LayeredIntegrationControl):
+            raise ValueError("integration_control must be a LayeredIntegrationControl")
+        conservative_cell_enthalpy = conservative_cell_enthalpy or integration_control is not None
+        if stop_at_liquid_cell_mass_kg is not None and (
+            not math.isfinite(stop_at_liquid_cell_mass_kg)
+            or not 0.0 < stop_at_liquid_cell_mass_kg < min(initial.liquid_masses_kg)
+        ):
+            raise ValueError("the liquid handoff mass must be positive and below the initial liquid mass")
         # RK4 stages can briefly cross a phase manifold even when the final
         # requested step would be physically admissible. Callers that need an
         # event-safe diagnostic can opt into deterministic substepping by
@@ -2545,14 +2803,20 @@ class LayeredTank:
         minimum_step = (
             float(minimum_step_s)
             if minimum_step_s is not None
-            else float(time_step_s)
+            else min(float(time_step_s), 0.05) if integration_control else float(time_step_s)
         )
+        if integration_control and stop_at_liquid_cell_mass_kg is not None:
+            if minimum_step > integration_control.liquid_event_tolerance_s:
+                raise ValueError("the minimum step must allow localization of the liquid-cell threshold")
         p = self.parameters
         empty_flows: CellFlows = (
             tuple(() for _ in range(p.liquid_cell_count)),
             tuple(() for _ in range(p.vapor_cell_count)),
         )
-        state = self.project_pressure(initial)
+        project_volume = (
+            self.project_volume_conserving_energy if conservative_cell_enthalpy else self.project_pressure
+        )
+        state = project_volume(initial)
         initial_mass = self.total_mass_kg(state)
         initial_energy = self.total_energy_J(state)
         cumulative_mass = 0.0
@@ -2563,10 +2827,11 @@ class LayeredTank:
         cumulative_latent_phase_change_energy = 0.0
         cumulative_distributed_boiling_mass = 0.0
         cumulative_distributed_boiling_latent_energy = 0.0
+        cumulative_absolute_energy_exchange = 0.0
         results: list[LayeredTankStepResult] = []
 
         def evaluate(time: float, candidate: LayeredTankState) -> tuple[LayeredTankDerivative, LayeredTankState]:
-            projected = self.project_pressure(candidate)
+            projected = project_volume(candidate)
             projected = self._project_distributed_boiling_manifold(projected)
             thermo = self.thermo(projected)
             liquid_flows, vapor_flows = (
@@ -2595,14 +2860,47 @@ class LayeredTank:
         ) -> tuple[LayeredTankState, LayeredTankDerivative]:
             """Advance one admissible RK4 step, preserving phase checks."""
 
+            def advance(derivative, dt, stages):
+                candidate = self._advance(state, derivative, dt)
+                if not conservative_cell_enthalpy:
+                    return candidate
+
+                def enthalpies(initial_masses, initial_h, final_masses, phase):
+                    # Integrate H=m*h directly. Together with pressure and
+                    # wall temperature this makes total energy a linear RK
+                    # invariant, even when the phase masses change markedly.
+                    extensive_change = np.zeros(len(initial_masses))
+                    for stage, rates, weight in stages:
+                        masses = np.asarray(getattr(stage, f"{phase}_masses_kg"))
+                        specific_h = np.asarray(getattr(stage, f"{phase}_specific_enthalpies_J_kg"))
+                        dm = np.asarray(getattr(rates, f"{phase}_mass_rates_kg_s"))
+                        dh = np.asarray(getattr(rates, f"{phase}_enthalpy_rates_J_kg_s"))
+                        extensive_change += weight * (masses * dh + specific_h * dm)
+                    return tuple((np.asarray(initial_masses) * initial_h + dt * extensive_change) / final_masses)
+
+                return LayeredTankState(
+                    candidate.pressure_Pa, candidate.liquid_masses_kg,
+                    enthalpies(state.liquid_masses_kg, state.liquid_specific_enthalpies_J_kg,
+                               candidate.liquid_masses_kg, "liquid"),
+                    candidate.vapor_masses_kg,
+                    enthalpies(state.vapor_masses_kg, state.vapor_specific_enthalpies_J_kg,
+                               candidate.vapor_masses_kg, "vapor"),
+                    candidate.wall_temperatures_K,
+                )
+
             k1, state = evaluate(step_time, step_state)
-            k2, _ = evaluate(step_time + step_dt / 2.0, self._advance(state, k1, step_dt / 2.0))
-            k3, _ = evaluate(step_time + step_dt / 2.0, self._advance(state, k2, step_dt / 2.0))
-            k4, _ = evaluate(step_time + step_dt, self._advance(state, k3, step_dt))
+            k2, second = evaluate(
+                step_time + step_dt / 2.0, advance(k1, step_dt / 2.0, ((state, k1, 1.0),)),
+            )
+            k3, third = evaluate(
+                step_time + step_dt / 2.0, advance(k2, step_dt / 2.0, ((second, k2, 1.0),)),
+            )
+            k4, fourth = evaluate(
+                step_time + step_dt, advance(k3, step_dt, ((third, k3, 1.0),)),
+            )
 
             def combine(name: str) -> tuple[float, ...]:
-                a = np.asarray(getattr(k1, name)); b = np.asarray(getattr(k2, name))
-                c = np.asarray(getattr(k3, name)); d = np.asarray(getattr(k4, name))
+                a, b, c, d = (np.asarray(getattr(stage, name)) for stage in (k1, k2, k3, k4))
                 return tuple(float(value) for value in (a + 2*b + 2*c + d) / 6.0)
 
             averaged = LayeredTankDerivative(
@@ -2638,41 +2936,125 @@ class LayeredTank:
                 boundary_mass_rate_kg_s=(k1.boundary_mass_rate_kg_s + 2*k2.boundary_mass_rate_kg_s + 2*k3.boundary_mass_rate_kg_s + k4.boundary_mass_rate_kg_s) / 6.0,
                 boundary_energy_rate_W=(k1.boundary_energy_rate_W + 2*k2.boundary_energy_rate_W + 2*k3.boundary_energy_rate_W + k4.boundary_energy_rate_W) / 6.0,
             )
-            state = self.project_pressure(self._advance(state, averaged, step_dt))
+            state = project_volume(advance(
+                averaged, step_dt,
+                ((state, k1, 1/6), (second, k2, 1/3), (third, k3, 1/3), (fourth, k4, 1/6)),
+            ))
             state = self._project_distributed_boiling_manifold(state)
-
-
             return state, averaged
 
+        def reached_liquid_threshold(candidate: LayeredTankState) -> bool:
+            return (
+                stop_at_liquid_cell_mass_kg is not None
+                and min(candidate.liquid_masses_kg) <= stop_at_liquid_cell_mass_kg
+            )
+
         time = 0.0
+        trial_step = float(time_step_s)
+        accepted_since_resize = 0
         while time < duration_s - 1e-12:
-            dt = min(time_step_s, duration_s - time)
+            dt = min(trial_step, duration_s - time)
+            reduced = False
+            rejected_trials = 0
+            defect = None
             while True:
+                locate_threshold = False
                 try:
-                    candidate_state, averaged = rk4_step(time, state, dt)
-                    break
-                except (ValueError, RuntimeError, OverflowError):
+                    if integration_control is None:
+                        candidate_state, averaged = rk4_step(time, state, dt)
+                        accepted_rates = ((averaged, dt),)
+                    else:
+                        half = dt / 2
+                        middle, first_rates = rk4_step(time, state, half)
+                        if reached_liquid_threshold(middle):
+                            # Avoid advancing beyond a handoff that already
+                            # occurred in the first half of the trial.
+                            locate_threshold = True
+                        else:
+                            candidate_state, second_rates = rk4_step(time + half, middle, half)
+                            locate_threshold = (
+                                reached_liquid_threshold(candidate_state)
+                                and dt > integration_control.liquid_event_tolerance_s
+                            )
+                        if not locate_threshold:
+                            coarse, _ = rk4_step(time, state, dt)
+                            defect = integration_control.defect(coarse, candidate_state)
+                            accepted_rates = ((first_rates, half), (second_rates, half))
+                except (ValueError, RuntimeError, OverflowError) as error:
                     if dt <= minimum_step * (1.0 + 1.0e-12):
+                        if integration_control:
+                            raise RuntimeError(
+                                f"layered integration failed at t={time:g} s, minimum step={dt:g} s: {error}"
+                            ) from error
                         raise
                     dt = max(minimum_step, dt / 2.0)
+                    reduced = True
+                    rejected_trials += 1
+                    continue
+                if locate_threshold:
+                    # A terminal handoff may fall inside the minimum regular
+                    # step just as the end of the requested duration can.
+                    if time + dt / 2 <= time:
+                        raise RuntimeError(f"liquid-cell handoff cannot be localized at t={time:g} s")
+                    dt /= 2
+                    rejected_trials += 1
+                    continue
+                if defect is not None and defect > 1.0:
+                    if dt <= minimum_step * (1.0 + 1e-12):
+                        raise RuntimeError(
+                            f"layered integration tolerance not met at t={time:g} s "
+                            f"(step={dt:g} s, defect={defect:.4g})"
+                        )
+                    dt = max(minimum_step, dt * min(0.8, max(0.2, 0.9 * defect ** -0.2)))
+                    rejected_trials += 1
+                    continue
+                break
+            if defect is not None:
+                factor = 2.0 if defect == 0.0 else min(2.0, max(0.5, 0.9 * defect ** -0.2))
+                trial_step = min(time_step_s, max(minimum_step, dt * factor))
+            elif conservative_cell_enthalpy:
+                if reduced:
+                    trial_step = dt
+                    accepted_since_resize = 0
+                else:
+                    accepted_since_resize += 1
+                    if accepted_since_resize == 12:
+                        trial_step = min(time_step_s, dt * 1.25)
+                        accepted_since_resize = 0
             state = candidate_state
-            cumulative_mass += averaged.boundary_mass_rate_kg_s * dt
-            cumulative_energy += averaged.boundary_energy_rate_W * dt
-            cumulative_evaporation += averaged.evaporation_rate_kg_s * dt
-            cumulative_liquid_interface_heat += averaged.liquid_interface_heat_W * dt
-            cumulative_vapor_interface_heat += averaged.vapor_interface_heat_W * dt
-            cumulative_latent_phase_change_energy += averaged.latent_phase_change_power_W * dt
-            cumulative_distributed_boiling_mass += (
-                averaged.distributed_boiling_rate_kg_s * dt
-            )
-            cumulative_distributed_boiling_latent_energy += (
-                averaged.distributed_boiling_latent_power_W * dt
-            )
+            for rates, elapsed in accepted_rates:
+                cumulative_mass += rates.boundary_mass_rate_kg_s * elapsed
+                energy_exchange = rates.boundary_energy_rate_W * elapsed
+                cumulative_energy += energy_exchange
+                cumulative_absolute_energy_exchange += abs(energy_exchange)
+                cumulative_evaporation += rates.evaporation_rate_kg_s * elapsed
+                cumulative_liquid_interface_heat += rates.liquid_interface_heat_W * elapsed
+                cumulative_vapor_interface_heat += rates.vapor_interface_heat_W * elapsed
+                cumulative_latent_phase_change_energy += rates.latent_phase_change_power_W * elapsed
+                cumulative_distributed_boiling_mass += rates.distributed_boiling_rate_kg_s * elapsed
+                cumulative_distributed_boiling_latent_energy += rates.distributed_boiling_latent_power_W * elapsed
             time += dt
+            mass_residual = self.total_mass_kg(state) - initial_mass - cumulative_mass
+            energy_residual = self.total_energy_J(state) - initial_energy - cumulative_energy
+            if integration_control:
+                energy_limit = integration_control.energy_balance_atol_J + (
+                    integration_control.energy_balance_rtol * cumulative_absolute_energy_exchange
+                )
+                if (abs(mass_residual) > integration_control.mass_balance_atol_kg
+                        or abs(energy_residual) > energy_limit):
+                    raise RuntimeError(
+                        f"layered conservation check failed at t={time:g} s "
+                        f"(step={dt:g} s, mass residual={mass_residual:.4g} kg, "
+                        f"energy residual={energy_residual:.4g} J)"
+                    )
             results.append(LayeredTankStepResult(
                 time_s=time,
                 state=state,
-                thermo=self.thermo(state),
+                # Long forward diagnostics can use the compact state-only
+                # mode.  The state already contains pressure and all energy
+                # variables; retaining a full EOS-expanded thermo tree for
+                # every step is unnecessary and can dominate memory use.
+                thermo=self.thermo(state) if store_thermo else None,
                 cumulative_boundary_mass_kg=cumulative_mass,
                 cumulative_boundary_energy_J=cumulative_energy,
                 cumulative_evaporation_mass_kg=cumulative_evaporation,
@@ -2685,7 +3067,11 @@ class LayeredTank:
                 cumulative_distributed_boiling_latent_energy_J=(
                     cumulative_distributed_boiling_latent_energy
                 ),
-                total_mass_residual_kg=self.total_mass_kg(state) - initial_mass - cumulative_mass,
-                total_energy_residual_J=self.total_energy_J(state) - initial_energy - cumulative_energy,
+                total_mass_residual_kg=mass_residual,
+                total_energy_residual_J=energy_residual,
+                integration_defect=defect,
+                rejected_trials=rejected_trials,
             ))
+            if reached_liquid_threshold(state):
+                break
         return results

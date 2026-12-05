@@ -22,6 +22,7 @@ from .natural_circulation import *
 from .tank import *
 from .stratified_tank import *
 from .layered_tank import *
+from .wall_heat_allocation import BudgetedWallHeat, QuasiSteadyWallHeat
 from .common_pressure import *
 from .radial_axial_transport import *
 from .radial_axial_tank import *

@@ -2,6 +2,7 @@ import pytest
 
 from lh2dt import (
     HorizontalVesselGeometry,
+    LayeredIntegrationControl,
     LayeredTank,
     LayeredTankParameters,
     LayeredTankState,
@@ -1046,3 +1047,96 @@ def test_two_sided_phase_change_closes_vapor_condensation_during_outflow():
     assert result.cumulative_boundary_mass_kg == pytest.approx(
         -outflow_kg_s * 2.0, rel=1.0e-10
     )
+
+
+def test_conservative_rk4_preserves_energy_during_vapor_mass_change():
+    tank = make_tank(1, 1)
+    saturation_K = tank.properties.saturated_liquid(400_000.0).temperature_K
+    initial = tank.initialize_temperature_profiles(
+        400_000.0, 0.08, liquid_temperatures_K=(saturation_K - 1.0,), vapor_temperatures_K=(30.0,),
+    )
+    liquid, _ = empty_flows(tank)
+    initial_temperature = tank.thermo(initial).liquid[0].temperature_K
+    results = tank.simulate(
+        initial, duration_s=8.0, time_step_s=2.0,
+        ambient_temperature_K=initial_temperature,
+        flow_callback=lambda _time, _thermo: (liquid, ((MassEnergyFlow(-0.1, 0.0, "outlet"),),)),
+        fluid_heat_callback=lambda _time, _thermo: ((0.0,), (300.0,)),
+        minimum_step_s=0.25, conservative_cell_enthalpy=True,
+    )
+
+    assert results[-1].state.vapor_masses_kg[0] < initial.vapor_masses_kg[0] - 0.5
+    assert all(abs(step.total_mass_residual_kg) < 1e-10 for step in results)
+    assert all(abs(step.total_energy_residual_J) < 1e-5 for step in results)
+    assert all(abs(step.thermo.volume_residual_m3) < 1e-8 for step in results)
+
+
+def test_layered_solver_returns_accepted_state_at_liquid_cell_handoff():
+    tank = make_tank(1, 1)
+    pressure = 400_000.0
+    saturation_K = tank.properties.saturated_liquid(pressure).temperature_K
+    initial = tank.initialize_temperature_profiles(
+        pressure, 0.08, liquid_temperatures_K=(saturation_K - 1.0,), vapor_temperatures_K=(30.0,),
+    )
+    cutoff = initial.liquid_masses_kg[0] - 0.33
+    steps = tank.simulate(
+        initial, duration_s=8.0, time_step_s=0.5, ambient_temperature_K=saturation_K,
+        flow_callback=lambda _time, _thermo: (((MassEnergyFlow(-0.1, 0.0, "outlet"),),), ((),)),
+        conservative_cell_enthalpy=True, stop_at_liquid_cell_mass_kg=cutoff,
+    )
+
+    assert steps[-2].state.liquid_masses_kg[0] > cutoff
+    assert steps[-1].state.liquid_masses_kg[0] <= cutoff
+    assert steps[-1].time_s < 8.0
+    assert abs(steps[-1].total_energy_residual_J) < 1e-5
+
+
+def test_adaptive_conservative_integration_rejects_inaccurate_heating_step():
+    tank = make_tank(1, 1)
+    pressure = 400_000.0
+    saturation = tank.properties.saturated_liquid(pressure).temperature_K
+    state = tank.initialize_temperature_profiles(
+        pressure, 0.08, liquid_temperatures_K=(saturation - 1.0,), vapor_temperatures_K=(30.0,),
+    )
+
+    def fluid_heat(time, _thermo):
+        return (0.0,), (100.0 + 10_000.0 * (time / 20.0) ** 4,)
+
+    result = tank.simulate(
+        state, 20.0, 20.0, saturation, fluid_heat_callback=fluid_heat,
+        integration_control=LayeredIntegrationControl(relative_tolerance=1e-7),
+    )
+    assert result[-1].time_s == 20.0
+    assert sum(step.rejected_trials for step in result) > 0
+    assert all(0 <= step.integration_defect <= 1 for step in result)
+    assert abs(result[-1].cumulative_boundary_energy_J - 42_000) < 4.0
+    assert all(abs(step.total_energy_residual_J) < 1e-5 for step in result)
+    with pytest.raises(RuntimeError, match=r"tolerance not met at t=0 s"):
+        tank.simulate(
+            state, 20.0, 20.0, saturation, fluid_heat_callback=fluid_heat, minimum_step_s=20.0,
+            integration_control=LayeredIntegrationControl(relative_tolerance=1e-7),
+        )
+
+
+def test_adaptive_conservative_integration_localizes_handoff_on_accepted_trajectory():
+    tank = make_tank(1, 1)
+    pressure = 400_000.0
+    saturation = tank.properties.saturated_liquid(pressure).temperature_K
+    state = tank.initialize_temperature_profiles(
+        pressure, 0.08, liquid_temperatures_K=(saturation - 1.0,), vapor_temperatures_K=(30.0,),
+    )
+    threshold = state.liquid_masses_kg[0] - 0.33
+    control = LayeredIntegrationControl(liquid_event_tolerance_s=0.1)
+
+    def flow(_time, _thermo):
+        return ((MassEnergyFlow(-0.1, 0.0, "outlet"),),), ((),)
+
+    steps = tank.simulate(
+        state, 8.0, 2.0, saturation, flow_callback=flow,
+        stop_at_liquid_cell_mass_kg=threshold, integration_control=control,
+    )
+    assert steps[-2].state.liquid_masses_kg[0] > threshold
+    assert steps[-1].state.liquid_masses_kg[0] <= threshold
+    assert steps[-1].time_s - steps[-2].time_s <= control.liquid_event_tolerance_s
+    assert abs(steps[-1].total_mass_residual_kg) < 1e-10
+    assert abs(steps[-1].total_energy_residual_J) < 1e-5
