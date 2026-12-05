@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-05
+
+- Evaluate single-phase transport and heat capacity on the respective
+  saturation branch for endpoint qualities within the existing tolerance.
+  This supports CoolProp 8.1 without a dependency downgrade.
+- Improve the radial-axial volume projection at machine-scale pressure
+  differences while retaining the existing volume and energy tolerances.
+
 ## 0.2.0 — 2026-12-05
 
 ### Layered storage tank

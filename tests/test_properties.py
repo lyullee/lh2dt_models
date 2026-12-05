@@ -35,6 +35,26 @@ class PropertyTests(unittest.TestCase):
         )
         self.assertEqual(reconstructed.quality, 1.0)
 
+    def test_transport_uses_saturation_branch_for_near_endpoint_quality(self):
+        properties = HydrogenProperties()
+        pressure = 300_000.0
+        liquid = properties.saturated_liquid(pressure)
+        vapor = properties.saturated_vapor(pressure)
+        latent = vapor.specific_enthalpy_J_kg - liquid.specific_enthalpy_J_kg
+        for quality, reference in ((5.0e-8, liquid), (1.0 - 5.0e-8, vapor)):
+            state = properties.from_ph(pressure, liquid.specific_enthalpy_J_kg + quality * latent)
+            self.assertAlmostEqual(state.quality, quality, delta=1.0e-10)
+            for value in (
+                properties.thermal_conductivity_W_mK,
+                properties.viscosity_Pa_s,
+                properties.isobaric_heat_capacity_J_kgK,
+                properties.isochoric_heat_capacity_J_kgK,
+                properties.isobaric_expansion_coefficient_1_K,
+            ):
+                with self.subTest(quality=quality, method=value.__name__):
+                    expected = value(reference)
+                    self.assertAlmostEqual(value(state), expected, delta=abs(expected) * 1.0e-9)
+
     def test_pressure_density_roundtrip(self):
         properties = HydrogenProperties()
         source = properties.from_pT(500_000.0, 30.0)

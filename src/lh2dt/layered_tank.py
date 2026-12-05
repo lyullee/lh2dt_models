@@ -28,7 +28,7 @@ from .natural_convection import (
     YangWestRangeError,
     yang_west_2015_cryogenic_tank,
 )
-from .properties import HydrogenProperties, ThermoState
+from .properties import SATURATION_TRANSPORT_QUALITY_TOLERANCE, HydrogenProperties, ThermoState
 from .phase_change import (
     kinetic_gas_film_heat_transfer_coefficient,
     schrage_mass_flux,
@@ -1156,7 +1156,7 @@ class LayeredTank:
             self.properties.from_ph(state.pressure_Pa, enthalpy)
             for enthalpy in state.vapor_specific_enthalpies_J_kg
         )
-        quality_tolerance = 1.0e-7
+        quality_tolerance = SATURATION_TRANSPORT_QUALITY_TOLERANCE
         if any(
             item.quality is not None and item.quality > quality_tolerance
             for item in liquid

@@ -965,6 +965,7 @@ class RadialAxialTank:
         pmin = self.parameters.minimum_pressure_Pa
         pmax = self.parameters.maximum_pressure_Pa
         volume_tolerance = max(volume, 1.0) * 1.0e-12
+        closure_tolerance = max(volume, 1.0) * 1.0e-10
         nl = self.parameters.liquid_level_count
         liquid_indices = set(range(2 * nl))
         vapor_indices = set(range(2 * nl, self.cell_count))
@@ -1076,9 +1077,26 @@ class RadialAxialTank:
                 )
                 pressure = float(brentq(
                     lambda value: build(value)[0], low, high,
-                    xtol=1.0e-7, rtol=1.0e-11,
+                    # Converge the pressure root more tightly than the
+                    # subsequent volume-residual check requires.
+                    xtol=1.0e-9, rtol=4.0 * np.finfo(float).eps,
                 ))
             residual, adjusted = build(pressure)
+            if abs(residual) > closure_tolerance:
+                # A pressure/enthalpy EOS flash can be noisy at machine-scale
+                # pressure differences. Check adjacent representable inputs
+                # while retaining the same energy equation and volume limit.
+                root = pressure
+                ulp = math.ulp(root)
+                for offset in range(1, 33):
+                    for candidate in (root - offset * ulp, root + offset * ulp):
+                        if not pmin <= candidate <= pmax:
+                            continue
+                        candidate_residual, candidate_enthalpies = build(candidate)
+                        if abs(candidate_residual) < abs(residual):
+                            pressure, residual, adjusted = candidate, candidate_residual, candidate_enthalpies
+                    if abs(residual) <= closure_tolerance:
+                        break
             return pressure, residual, adjusted
 
         for _ in range(self.cell_count + 1):
@@ -1125,9 +1143,14 @@ class RadialAxialTank:
             pressure, masses_array, adjusted, state.wall_temperatures_K
         )
         projected_thermo = self.thermo(projected)
-        tolerance = max(volume, 1.0) * 1.0e-10
-        if abs(residual) > tolerance or abs(projected_thermo.volume_residual_m3) > tolerance:
-            raise RuntimeError("radial-axial tank projection did not close volume")
+        if (abs(residual) > closure_tolerance
+                or abs(projected_thermo.volume_residual_m3) > closure_tolerance):
+            raise RuntimeError(
+                "radial-axial tank projection did not close volume "
+                f"(root residual={residual:.6g} m^3, "
+                f"state residual={projected_thermo.volume_residual_m3:.6g} m^3, "
+                f"limit={closure_tolerance:.6g} m^3)"
+            )
         projected_fluid_energy = (
             float(np.dot(masses_array, adjusted)) - pressure * volume
         )

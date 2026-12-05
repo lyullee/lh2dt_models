@@ -14,6 +14,10 @@ import math
 import CoolProp.CoolProp as CP
 
 
+_SATURATION_QUALITY_TOLERANCE = 1.0e-8
+SATURATION_TRANSPORT_QUALITY_TOLERANCE = 1.0e-7
+
+
 @dataclass(frozen=True)
 class ThermoState:
     pressure_Pa: float
@@ -61,7 +65,7 @@ class HydrogenProperties:
         # after a pressure/enthalpy round trip.  Preserve the explicit
         # saturated endpoint rather than misclassifying the same branch as
         # single-phase liquid or vapor in a circulation closure.
-        quality_tolerance = 1.0e-8
+        quality_tolerance = _SATURATION_QUALITY_TOLERANCE
         if -quality_tolerance <= quality_raw <= 1.0 + quality_tolerance:
             quality = min(max(quality_raw, 0.0), 1.0)
         else:
@@ -125,28 +129,30 @@ class HydrogenProperties:
             "Q", 0.0, self.fluid,
         ))
 
-    def viscosity_Pa_s(self, state: ThermoState) -> float:
+    def _state_property(self, key: str, state: ThermoState) -> float:
+        # A cell accepted within the saturation endpoint tolerance needs the
+        # corresponding pure-phase transport/heat capacity. A P,H flash can
+        # instead classify it as a mixture, including a rounded Q=0 or Q=1.
+        quality = state.quality
+        tolerance = SATURATION_TRANSPORT_QUALITY_TOLERANCE
+        if quality is not None and (quality <= tolerance or quality >= 1.0 - tolerance):
+            endpoint = 0.0 if quality <= tolerance else 1.0
+            return float(CP.PropsSI(key, "P", state.pressure_Pa, "Q", endpoint, self.fluid))
         return float(CP.PropsSI(
-            "VISCOSITY", "P", state.pressure_Pa, "Hmass", state.specific_enthalpy_J_kg, self.fluid
+            key, "P", state.pressure_Pa, "Hmass", state.specific_enthalpy_J_kg, self.fluid
         ))
+
+    def viscosity_Pa_s(self, state: ThermoState) -> float:
+        return self._state_property("VISCOSITY", state)
 
     def thermal_conductivity_W_mK(self, state: ThermoState) -> float:
-        return float(CP.PropsSI(
-            "CONDUCTIVITY", "P", state.pressure_Pa,
-            "Hmass", state.specific_enthalpy_J_kg, self.fluid,
-        ))
+        return self._state_property("CONDUCTIVITY", state)
 
     def isobaric_heat_capacity_J_kgK(self, state: ThermoState) -> float:
-        return float(CP.PropsSI(
-            "Cpmass", "P", state.pressure_Pa,
-            "Hmass", state.specific_enthalpy_J_kg, self.fluid,
-        ))
+        return self._state_property("Cpmass", state)
 
     def isochoric_heat_capacity_J_kgK(self, state: ThermoState) -> float:
-        return float(CP.PropsSI(
-            "Cvmass", "P", state.pressure_Pa,
-            "Hmass", state.specific_enthalpy_J_kg, self.fluid,
-        ))
+        return self._state_property("Cvmass", state)
 
     def specific_gas_constant_J_kgK(self) -> float:
         return float(
@@ -195,10 +201,7 @@ class HydrogenProperties:
         ))
 
     def isobaric_expansion_coefficient_1_K(self, state: ThermoState) -> float:
-        return float(CP.PropsSI(
-            "ISOBARIC_EXPANSION_COEFFICIENT", "P", state.pressure_Pa,
-            "Hmass", state.specific_enthalpy_J_kg, self.fluid,
-        ))
+        return self._state_property("ISOBARIC_EXPANSION_COEFFICIENT", state)
 
     def specific_volume_derivatives_ph(self, state: ThermoState) -> tuple[float, float]:
         """Return ``dv/dp|h`` and ``dv/dh|p`` in SI units."""
