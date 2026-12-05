@@ -2,6 +2,15 @@
 
 First-principles, composable liquid-hydrogen equipment and process-network models for Python.
 
+<!-- readme-navigation:start -->
+**On this page**
+
+- **Scope** · [What the library does](#what-the-library-does) · [Model architecture](#model-architecture)
+- **Getting started** · [Design principles](#design-principles) · [Installation](#installation)
+- **Evidence and limitations** · [Observation loading and blind validation](#observation-loading-and-blind-validation) · [Instrumentation and HART observations](#instrumentation-and-hart-observations) · [Release, DOI, and citation](#release-doi-and-citation)
+- **License and citation** · [Development](#development) · [Scope and responsible use](#scope-and-responsible-use)
+<!-- readme-navigation:end -->
+
 lh2dt_models is the distribution name on PyPI. The implementation package is imported as
 lh2dt for compatibility with the original model examples, and lh2dt_models is also provided
 as a compatibility namespace. Both imports are supported:
