@@ -759,14 +759,16 @@ The project is released from Git tags. A release contains:
 - the exact commit used to build both artifacts;
 - CITATION.cff and .zenodo.json metadata.
 
-Zenodo can archive each GitHub release and assign a persistent DOI. The DOI for a release is created
-by Zenodo after the repository is enabled and the release is processed; do not invent or hard-code a
-DOI before it is visible in the Zenodo record. After a DOI is assigned, cite the specific release
-record rather than an unversioned development checkout.
+Cite the Zenodo record for the software version used. The [v0.2.1 release DOI](https://doi.org/10.5281/zenodo.24864771)
+identifies the archived source for this version. The [project DOI](https://doi.org/10.5281/zenodo.23206688)
+identifies the collection of releases.
 
-For package users, cite the release tag and repository URL. For academic work, include the model
-version, property backend, model level, physical parameter source, time step, boundary conditions,
-and validation data selection in addition to the citation.
+> LH2DT Contributors. (2026). *lh2dt_models: First-principles liquid-hydrogen component and network models*
+> (Version 0.2.1) [Computer software]. Zenodo. [10.5281/zenodo.24864771](https://doi.org/10.5281/zenodo.24864771)
+
+Download machine-readable citation metadata from [CITATION.cff](CITATION.cff). For academic work,
+include the property backend, model level, physical parameter source, time step, boundary conditions,
+and validation data selection in addition to the software citation.
 
 ## Scope and responsible use
 

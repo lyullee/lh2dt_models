@@ -1,11 +1,12 @@
 cff-version: 1.2.0
 title: "lh2dt_models: First-principles liquid-hydrogen component and network models"
 version: 0.2.1
-message: "If you use lh2dt_models, please cite this software and the version used."
+doi: "10.5281/zenodo.24864771"
+date-released: "2026-12-05"
+message: "If you use lh2dt_models, please cite the software version you used."
 type: software
 authors:
-  - family-names: "LH2DT"
-    given-names: "Contributors"
+  - name: "LH2DT Contributors"
 license: MIT
 repository-code: "https://github.com/lyullee/lh2dt_models"
 url: "https://github.com/lyullee/lh2dt_models"

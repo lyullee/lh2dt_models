@@ -23,10 +23,15 @@ historian data, photographs, videos, P&IDs, site tags, or private asset catalogs
 
 ## DOI through Zenodo
 
-Connect GitHub to Zenodo, enable `lyullee/lh2dt_models`, and create a GitHub
-release named `v0.1.0`. Zenodo archives the release and assigns a DOI. `CITATION.cff`
-and `.zenodo.json` supply the software metadata. Add the issued DOI to subsequent
-release metadata rather than inventing one in source files.
+GitHub releases are archived automatically for the repository enabled in
+Zenodo. Use the DOI for the version cited. Version 0.2.1 is archived at
+[10.5281/zenodo.24864771](https://doi.org/10.5281/zenodo.24864771). The
+[project DOI](https://doi.org/10.5281/zenodo.23206688) refers to the
+collection of versions.
+
+After each release is archived, update the version, release date, and
+version DOI in [CITATION.cff](../CITATION.cff) and the citation in the
+[README](../README.md#release-doi-and-citation).
 
 ## PyPI
 
